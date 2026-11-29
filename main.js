@@ -46,6 +46,7 @@ const U = {
   uFogDen: { value: 0.026 },
   sunMap: { value: null },
   hgtMap: { value: null },
+  skyMap: { value: null },
   uHalf: { value: 140 },
   uHmin: { value: 0 },
   uHrange: { value: 1 },
@@ -82,21 +83,32 @@ const COMMON_VS = /* glsl */`
 
 const COMMON_FS_HEAD = /* glsl */`
   uniform vec3 uSunDir, uSunCol, uSkyCol, uGndCol, uFogCol, uTint;
-  uniform float uFogDen, uHalf, uHmin, uHrange, uTime;
-  uniform sampler2D sunMap, hgtMap, map;
+  uniform float uFogDen, uHalf, uHmin, uHrange, uTime, uGust;
+  uniform sampler2D sunMap, hgtMap, skyMap, map, nmap;
   varying vec3 vWorld; varying vec3 vNormal; varying vec2 vUv; varying float vLocalH;
   vec2 worldUV(vec3 w) { return vec2((w.x + uHalf) / (2.0 * uHalf), (-w.z + uHalf) / (2.0 * uHalf)); }
   float groundH(vec3 w) { return texture2D(hgtMap, worldUV(w)).r * uHrange + uHmin; }
-  float sunVis(vec3 w) {
-    float h = max(w.y - groundH(w), 0.0);
-    vec3 gp = w - uSunDir * (h / max(uSunDir.y, 0.2));
-    float v = texture2D(sunMap, worldUV(gp)).r;
-    return smoothstep(0.08, 0.85, v);
-  }
   float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
   float vnoise(vec2 p) {
     vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
     return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+  }
+  float sunVis(vec3 w) {
+    float h = max(w.y - groundH(w), 0.0);
+    vec3 gp = w - uSunDir * (h / max(uSunDir.y, 0.2));
+    // leaves moving in the wind make the sun flecks drift and shimmer
+    gp.xz += vec2(sin(uTime * 0.9 + gp.x * 0.15), cos(uTime * 0.7 + gp.z * 0.13)) * 0.22 * uGust;
+    float v = texture2D(sunMap, worldUV(gp)).r;
+    v *= 0.78 + 0.22 * vnoise(gp.xz * 1.7 + vec2(uTime * 0.6, uTime * 0.4));
+    return smoothstep(0.08, 0.85, v);
+  }
+  vec3 perturb(vec3 p, vec3 N, vec2 uv, vec3 mapN) {
+    vec3 q0 = dFdx(p), q1 = dFdy(p); vec2 st0 = dFdx(uv), st1 = dFdy(uv);
+    vec3 q1perp = cross(q1, N), q0perp = cross(N, q0);
+    vec3 T = q1perp * st0.x + q0perp * st1.x, B = q1perp * st0.y + q0perp * st1.y;
+    float det = max(dot(T, T), dot(B, B));
+    float sc = det == 0.0 ? 0.0 : inversesqrt(det);
+    return normalize(T * (mapN.x * sc) + B * (mapN.y * sc) + N * mapN.z);
   }
   vec3 applyFog(vec3 col, vec3 w) {
     vec3 v = w - cameraPosition;
@@ -109,8 +121,9 @@ const COMMON_FS_HEAD = /* glsl */`
   vec3 shade(vec3 albedo, vec3 N, vec3 w, float translucency, float aoBase) {
     float vis = sunVis(w);
     float h = max(w.y - groundH(w), 0.0);
-    float ao = clamp(aoBase + h * 0.03, 0.0, 1.0);
-    vec3 amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5) * ao;
+    float sky = texture2D(skyMap, worldUV(w)).r;
+    float ao = mix(0.22 + 0.78 * sky, 1.0, smoothstep(1.5, 22.0, h)) * mix(aoBase, 1.0, 0.45);
+    vec3 amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5) * ao * 1.6;
     float nl = dot(N, uSunDir);
     vec3 col = albedo * (amb + uSunCol * vis * max(nl, 0.0));
     col += albedo * uSunCol * vis * max(-nl, 0.0) * translucency;
@@ -122,11 +135,12 @@ const COMMON_FS_TAIL = /* glsl */`
   #include <colorspace_fragment>
 `;
 
-function makeMat({ kind, map = null, tint = [1, 1, 1], height = 25, sway = 0.25, flutter = 0.0,
+function makeMat({ kind, map = null, nmap = null, tint = [1, 1, 1], height = 25, sway = 0.25, flutter = 0.0,
                    wind = true, alpha = false, translucency = 0.0, ao = 0.5, doubleSide = false }) {
   const defines = {};
   if (wind) defines.WIND = '';
   if (flutter > 0) defines.FLUTTER = '';
+  if (nmap) defines.USE_NMAP = '';
   let body;
   if (kind === 'fern') {
     body = `
@@ -155,6 +169,9 @@ function makeMat({ kind, map = null, tint = [1, 1, 1], height = 25, sway = 0.25,
       ${alpha ? 'if (tx.a < 0.5) discard;' : ''}
       vec3 albedo = tx.rgb * uTint;
       vec3 N = normalize(vNormal); ${doubleSide ? 'if (!gl_FrontFacing) N = -N;' : ''}
+      #ifdef USE_NMAP
+        N = perturb(vWorld, N, vUv, texture2D(nmap, vUv).xyz * 2.0 - 1.0);
+      #endif
       vec3 col = shade(albedo, N, vWorld, ${translucency.toFixed(2)}, ${ao.toFixed(2)});
       gl_FragColor = vec4(applyFog(col, vWorld), 1.0);`;
   }
@@ -162,7 +179,7 @@ function makeMat({ kind, map = null, tint = [1, 1, 1], height = 25, sway = 0.25,
     defines,
     uniforms: {
       ...U,
-      map: { value: map },
+      map: { value: map }, nmap: { value: nmap },
       uTint: { value: new THREE.Color(...tint) },
       uHeight: { value: height }, uSway: { value: sway }, uFlutter: { value: flutter },
     },
@@ -192,9 +209,14 @@ async function load() {
     tex('tex_leafcluster.png'), tex('tex_needles.png'), tex('tex_bark_beech.png', { repeat: true }),
     tex('tex_bark_spruce.png', { repeat: true }), tex('tex_litter.png', { repeat: true }),
     tex('tex_path.png', { repeat: true }), tex('tex_moss.png', { repeat: true }), tex('sunmap.png', { srgb: false }),
+    tex('skymap.png', { srgb: false }), tex('tex_leafcluster_n.png', { srgb: false }),
+    tex('tex_bark_beech_n.png', { srgb: false, repeat: true }), tex('tex_bark_spruce_n.png', { srgb: false, repeat: true }),
+    tex('tex_litter_n.png', { srgb: false, repeat: true }), tex('tex_path_n.png', { srgb: false, repeat: true }),
+    tex('tex_impostors.png'),
   ]);
-  const [leaf, needles, barkB, barkS, litter, pathT, moss, sunmap] = texs;
-  Object.assign(ASSETS, { world, terrainBuf, gltf, leaf, needles, barkB, barkS, litter, pathT, moss, sunmap });
+  const [leaf, needles, barkB, barkS, litter, pathT, moss, sunmap, skymap, leafN, barkBN, barkSN, litterN, pathN, imp] = texs;
+  Object.assign(ASSETS, { world, terrainBuf, gltf, leaf, needles, barkB, barkS, litter, pathT, moss, sunmap,
+    skymap, leafN, barkBN, barkSN, litterN, pathN, imp });
 }
 
 // ------------------------------------------------------------------ terrain
@@ -227,6 +249,7 @@ function buildTerrain() {
   ht.needsUpdate = true;
   U.hgtMap.value = ht; U.uHalf.value = HALF; U.uHmin.value = hmin; U.uHrange.value = (hmax - hmin);
   U.sunMap.value = ASSETS.sunmap;
+  U.skyMap.value = ASSETS.skymap;
   ASSETS.sunmap.magFilter = THREE.LinearFilter;
 
   const geo = new THREE.BufferGeometry();
@@ -246,13 +269,14 @@ function buildTerrain() {
   geo.setIndex(idx);
   geo.computeVertexNormals();
   const mat = new THREE.ShaderMaterial({
-    uniforms: { ...U, litter: { value: ASSETS.litter }, pathT: { value: ASSETS.pathT }, moss: { value: ASSETS.moss } },
+    uniforms: { ...U, litter: { value: ASSETS.litter }, pathT: { value: ASSETS.pathT }, moss: { value: ASSETS.moss },
+      litterN: { value: ASSETS.litterN }, pathN: { value: ASSETS.pathN } },
     vertexShader: /* glsl */`
       varying vec3 vWorld; varying vec3 vNormal;
       void main() { vWorld = (modelMatrix * vec4(position, 1.0)).xyz; vNormal = normal;
         gl_Position = projectionMatrix * viewMatrix * vec4(vWorld, 1.0); }`,
     fragmentShader: COMMON_FS_HEAD.replace('varying vec2 vUv; varying float vLocalH;', '') + /* glsl */`
-      uniform sampler2D litter, pathT, moss;
+      uniform sampler2D litter, pathT, moss, litterN, pathN;
       void main() {
         vec2 uv = vWorld.xz * 0.5;
         vec3 lit = texture2D(litter, uv).rgb;
@@ -268,7 +292,11 @@ function buildTerrain() {
         albedo = mix(albedo, pth, pm);
         albedo *= 0.8 + 0.4 * vnoise(vWorld.xz * 0.15);
         vec3 N = normalize(vNormal);
-        vec3 col = shade(albedo, N, vWorld, 0.0, 0.42);
+        vec3 nl = texture2D(litterN, uv).xyz * 2.0 - 1.0;
+        vec3 np = texture2D(pathN, uv * 0.8).xyz * 2.0 - 1.0;
+        vec3 nm = normalize(mix(nl, np, pm));
+        N = perturb(vWorld, N, uv, nm);
+        vec3 col = shade(albedo, N, vWorld, 0.0, 0.6);
         gl_FragColor = vec4(applyFog(col, vWorld), 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -326,16 +354,67 @@ const TYPES = {
   rocks:    { prefix: 'rock',    radius: 50, height: 1,  sway: 0 },
 };
 const groups = [];
+const UA = navigator.userAgent;
+const IS_QUEST = /OculusBrowser|Quest/i.test(UA);
+const IS_VISION = /Macintosh/.test(UA) && navigator.maxTouchPoints > 1;
+const QUALITY = IS_QUEST ? { tree: 45, sap: 24, fern: 12, rock: 35, imp: 115 }
+  : IS_VISION ? { tree: 55, sap: 30, fern: 15, rock: 45, imp: 135 }
+  : { tree: 62, sap: 34, fern: 18, rock: 50, imp: 135 };
+TYPES.beeches.radius = TYPES.spruces.radius = QUALITY.tree;
+TYPES.saplings.radius = QUALITY.sap; TYPES.ferns.radius = QUALITY.fern; TYPES.rocks.radius = QUALITY.rock;
+let qScale = 1.0;   // reduced automatically when the frame rate drops
+const IMP = { mesh: null, list: [] };
+
+function buildImpostors() {
+  for (const g of groups) {
+    if (g.type !== 'beeches' && g.type !== 'spruces') continue;
+    for (const e of g.list) IMP.list.push({ pos: e.pos, s: e.s, cell: g.type === 'spruces' ? 2 : (e.v % 2) });
+  }
+  const geo = new THREE.PlaneGeometry(1, 1); geo.translate(0, 0.5, 0);
+  const cells = new THREE.InstancedBufferAttribute(new Float32Array(IMP.list.length), 1);
+  cells.setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute('aCell', cells);
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { ...U, imp: { value: ASSETS.imp } },
+    vertexShader: /* glsl */`
+      attribute float aCell; varying vec2 vUv; varying float vCell; varying vec3 vWorld; varying vec3 vNormal; varying float vLocalH;
+      void main() {
+        vec3 base = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+        float sx = length(instanceMatrix[0].xyz), sy = length(instanceMatrix[1].xyz);
+        vec3 toCam = cameraPosition - base; toCam.y = 0.0; toCam = normalize(toCam);
+        vec3 right = vec3(toCam.z, 0.0, -toCam.x);
+        vec3 wp = base + right * position.x * sx + vec3(0.0, 1.0, 0.0) * position.y * sy;
+        vUv = uv; vCell = aCell; vWorld = wp; vNormal = toCam; vLocalH = 0.0;
+        gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+      }`,
+    fragmentShader: COMMON_FS_HEAD + /* glsl */`
+      uniform sampler2D imp; varying float vCell;
+      void main() {
+        vec4 tx = texture2D(imp, vec2((vCell + vUv.x) / 3.0, vUv.y));
+        if (tx.a < 0.5) discard;
+        float sky = texture2D(skyMap, worldUV(vWorld)).r;
+        vec3 col = tx.rgb * mix(0.25, 0.6, sky) * mix(0.8, 1.2, vUv.y);
+        gl_FragColor = vec4(applyFog(col, vWorld), 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+    side: THREE.DoubleSide,
+  });
+  IMP.mesh = new THREE.InstancedMesh(geo, mat, IMP.list.length);
+  IMP.mesh.count = 0; IMP.mesh.frustumCulled = false;
+  IMP.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  scene.add(IMP.mesh);
+}
 
 function materialFor(name, type) {
   const T = TYPES[type] || { height: 1, sway: 0 };
   const n = (name || '').toLowerCase();
-  if (n.includes('leaves')) return makeMat({ kind: 'tex', map: ASSETS.leaf, alpha: true, doubleSide: true, translucency: 0.55,
+  if (n.includes('leaves')) return makeMat({ kind: 'tex', map: ASSETS.leaf, nmap: ASSETS.leafN, alpha: true, doubleSide: true, translucency: 0.55,
     height: T.height, sway: T.sway, flutter: 0.03, ao: type === 'saplings' ? 0.55 : 0.6 });
   if (n.includes('needles')) return makeMat({ kind: 'tex', map: ASSETS.needles, alpha: true, doubleSide: true, translucency: 0.25,
     height: T.height, sway: T.sway, flutter: 0.01, ao: 0.5 });
-  if (n.includes('bark_spruce')) return makeMat({ kind: 'tex', map: ASSETS.barkS, height: T.height, sway: T.sway, ao: 0.45 });
-  if (n.includes('bark')) return makeMat({ kind: 'tex', map: ASSETS.barkB, height: T.height, sway: T.sway, ao: 0.45 });
+  if (n.includes('bark_spruce')) return makeMat({ kind: 'tex', map: ASSETS.barkS, nmap: ASSETS.barkSN, height: T.height, sway: T.sway, ao: 0.45 });
+  if (n.includes('bark')) return makeMat({ kind: 'tex', map: ASSETS.barkB, nmap: ASSETS.barkBN, height: T.height, sway: T.sway, ao: 0.45 });
   if (n.includes('fern')) return makeMat({ kind: 'fern', tint: [0.09, 0.20, 0.035], doubleSide: true, translucency: 0.5,
     height: T.height, sway: T.sway, flutter: 0.02, ao: 0.55 });
   if (n.includes('log')) return makeMat({ kind: 'mossy', tint: [0.13, 0.09, 0.06], wind: false, ao: 0.45 });
@@ -386,7 +465,7 @@ function buildVegetation() {
 const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _s = new THREE.Vector3(), _up = new THREE.Vector3(0, 1, 0);
 function cullVegetation(camPos) {
   for (const g of groups) {
-    const r2 = g.cfg.radius * g.cfg.radius;
+    const r = g.cfg.radius * qScale, r2 = r * r;
     const counts = g.vmeshes.map(() => 0);
     for (const e of g.list) {
       const dx = e.pos.x - camPos.x, dz = e.pos.z - camPos.z;
@@ -399,7 +478,21 @@ function cullVegetation(camPos) {
     }
     g.vmeshes.forEach((arr, vi) => arr.forEach(im => { im.count = counts[vi]; im.instanceMatrix.needsUpdate = true; }));
   }
+  if (IMP.mesh) {
+    const rin = TYPES.beeches.radius * qScale, rout = QUALITY.imp;
+    const cells = IMP.mesh.geometry.getAttribute('aCell');
+    let k = 0;
+    for (const e of IMP.list) {
+      const dx = e.pos.x - camPos.x, dz = e.pos.z - camPos.z, d2 = dx * dx + dz * dz;
+      if (d2 <= rin * rin || d2 > rout * rout) continue;
+      _q.identity(); _s.set(16 * e.s, 32 * e.s, 1);
+      _m.compose(_tmpBase.set(e.pos.x, e.pos.y - 0.5 * e.s, e.pos.z), _q, _s);
+      IMP.mesh.setMatrixAt(k, _m); cells.array[k] = e.cell; k++;
+    }
+    IMP.mesh.count = k; IMP.mesh.instanceMatrix.needsUpdate = true; cells.needsUpdate = true;
+  }
 }
+const _tmpBase = new THREE.Vector3();
 
 // ------------------------------------------------------------------ light shafts in the clearings
 const beams = [];
@@ -478,7 +571,7 @@ for (let i = 0; i < 2; i++) {
 
 // ------------------------------------------------------------------ main loop
 const clock = new THREE.Clock();
-let cullTimer = 0;
+let cullTimer = 0, fpsAcc = 0, fpsN = 0;
 const tmp = new THREE.Vector3(), camWorld = new THREE.Vector3();
 function frame() {
   const dt = Math.min(clock.getDelta(), 0.1);
@@ -496,6 +589,14 @@ function frame() {
   rig.position.set(tmp.x, groundHeight(tmp.x, tmp.z), tmp.z);
   if (!renderer.xr.isPresenting) camera.rotation.set(pitch, yaw, 0, 'YXZ');
 
+  // frame-rate guard: shrink detail radii if the headset can't keep up
+  fpsAcc += dt; fpsN++;
+  if (fpsAcc > 3) {
+    const fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0;
+    const target = renderer.xr.isPresenting ? 68 : 45;
+    if (fps < target && qScale > 0.6) qScale = Math.max(0.6, qScale - 0.1);
+    else if (fps > target + 12 && qScale < 1.0) qScale = Math.min(1.0, qScale + 0.05);
+  }
   camera.getWorldPosition(camWorld);
   cullTimer -= dt;
   if (cullTimer <= 0) { cullVegetation(camWorld); cullTimer = 0.5; }
@@ -517,6 +618,7 @@ async function start() {
   buildSky();
   buildPath();
   buildVegetation();
+  buildImpostors();
   buildBeams();
   // look along the path at the start
   const a = pathAt(walk.s), b = pathAt(walk.s + 5);
@@ -556,4 +658,5 @@ window.__wald = {
     return renderer.domElement.toDataURL('image/jpeg', 0.8);
   },
   info() { return renderer.info.render; },
+  quality() { return { QUALITY, qScale, IS_QUEST, IS_VISION }; },
 };
