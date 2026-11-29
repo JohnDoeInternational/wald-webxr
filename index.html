@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Wald</title>
+  <style>
+    :root { --fg: #e9efe6; --muted: #a9b5a5; --bg: #0c120d; --accent: #c9d9a6; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+    canvas { display: block; }
+    #overlay { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+      justify-content: center; gap: 18px; background: radial-gradient(ellipse at center, rgba(12,18,13,.55), rgba(12,18,13,.92));
+      text-align: center; padding: 16px; transition: opacity .8s; }
+    #overlay.hidden { opacity: 0; pointer-events: none; }
+    h1 { font-weight: 300; letter-spacing: .35em; margin: 0; font-size: clamp(32px, 7vw, 64px); }
+    p { margin: 0; color: var(--muted); max-width: 520px; line-height: 1.5; }
+    .buttons { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+    button { font: inherit; font-size: 17px; padding: 12px 22px; border-radius: 999px; border: 1px solid var(--accent);
+      background: rgba(201,217,166,.12); color: var(--fg); cursor: pointer; }
+    button:disabled { opacity: .4; cursor: default; }
+    #status { font-size: 14px; color: var(--muted); min-height: 1.5em; }
+    #hint { position: fixed; bottom: 16px; left: 0; right: 0; text-align: center; color: var(--muted);
+      font-size: 14px; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <div id="overlay">
+    <h1>WALD</h1>
+    <p>Ein ruhiger Spaziergang durch einen mitteleuropäischen Buchenwald. Kopfhörer empfohlen.</p>
+    <div class="buttons">
+      <button id="btn-vr" disabled>VR betreten</button>
+      <button id="btn-browser" disabled>Im Browser ansehen</button>
+    </div>
+    <div id="status">Lade Wald …</div>
+    <p style="font-size:14px">Gehen und Anhalten: in VR kurz pinchen oder den Trigger drücken, im Browser klicken oder die Leertaste drücken. Umsehen: Kopf drehen, im Browser mit gedrückter Maus ziehen.</p>
+  </div>
+  <div id="hint"></div>
+  <script type="importmap">
+    { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    } }
+  </script>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
