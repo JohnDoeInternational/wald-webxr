@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Wald Splat</title>
+  <style>
+    :root { --fg: #e9efe6; --muted: #a9b5a5; --bg: #0c120d; --accent: #c9d9a6; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+    #overlay { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 16px; background: rgba(12,18,13,.85); text-align: center; padding: 16px; transition: opacity .6s; }
+    #overlay.hidden { opacity: 0; pointer-events: none; }
+    h1 { font-weight: 300; letter-spacing: .3em; margin: 0; font-size: clamp(28px, 6vw, 54px); }
+    p { margin: 0; color: var(--muted); max-width: 520px; line-height: 1.5; }
+    button { font: inherit; font-size: 17px; padding: 12px 22px; border-radius: 999px; border: 1px solid var(--accent);
+      background: rgba(201,217,166,.12); color: var(--fg); cursor: pointer; }
+    button:disabled { opacity: .4; cursor: default; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+  </style>
+</head>
+<body>
+  <div id="overlay">
+    <h1>WALD · SPLAT</h1>
+    <p>Prototyp: echter, eingescannter Ort als Gaussian Splat. Kurz pinchen/klicken: langsam in Blickrichtung gleiten oder anhalten.</p>
+    <div class="row"><button id="vr" disabled>VR betreten</button><button id="web" disabled>Im Browser ansehen</button></div>
+    <p id="status">Lade Splat …</p>
+  </div>
+  <script type="importmap">
+    { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/",
+      "@sparkjsdev/spark": "https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@2.1.0/dist/spark.module.js"
+    } }
+  </script>
+  <script type="module">
+    import * as THREE from 'three';
+    import { SparkRenderer, SplatMesh } from '@sparkjsdev/spark';
+    import { ForestAudio } from '../audio.js';
+
+    const params = new URLSearchParams(location.search);
+    const src = params.get('src') || 'forest.spz';
+    const status = document.getElementById('status');
+
+    const renderer = new THREE.WebGLRenderer({ antialias: false });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.xr.enabled = true;
+    renderer.xr.setReferenceSpaceType('local-floor');
+    document.body.appendChild(renderer.domElement);
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x9fb3b8);
+    const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 500);
+    const rig = new THREE.Group(); rig.add(camera); scene.add(rig);
+    camera.position.set(0, 1.6, 0);
+    addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+    const spark = new SparkRenderer({ renderer });
+    scene.add(spark);
+    const splat = new SplatMesh({ url: src });
+    // most capture apps export Y-down / OpenCV orientation
+    if (params.get('flip') !== '0') splat.quaternion.set(1, 0, 0, 0);
+    const sc = parseFloat(params.get('scale') || '1');
+    splat.scale.setScalar(sc);
+    splat.position.set(0, parseFloat(params.get('y') || '0'), 0);
+    scene.add(splat);
+
+    const audio = new ForestAudio();
+    let moving = false, speed = 0, yaw = 0, pitch = 0, drag = false, mv = 0, lx = 0, ly = 0;
+    const toggle = () => { moving = !moving; };
+    renderer.domElement.addEventListener('pointerdown', e => { drag = true; mv = 0; lx = e.clientX; ly = e.clientY; });
+    addEventListener('pointerup', () => { if (drag && mv < 6 && !renderer.xr.isPresenting) toggle(); drag = false; });
+    addEventListener('pointermove', e => { if (!drag || renderer.xr.isPresenting) return;
+      const dx = e.clientX - lx, dy = e.clientY - ly; mv += Math.abs(dx) + Math.abs(dy); lx = e.clientX; ly = e.clientY;
+      yaw -= dx * 0.004; pitch = Math.max(-1.2, Math.min(1.2, pitch - dy * 0.004)); });
+    addEventListener('keydown', e => { if (e.code === 'Space') toggle(); });
+    for (let i = 0; i < 2; i++) { const c = renderer.xr.getController(i); c.addEventListener('select', toggle); rig.add(c); }
+
+    const clock = new THREE.Clock(), dir = new THREE.Vector3();
+    renderer.setAnimationLoop(() => {
+      const dt = Math.min(clock.getDelta(), 0.1), t = clock.elapsedTime;
+      speed += Math.max(-0.5 * dt, Math.min(0.5 * dt, (moving ? 0.6 : 0) - speed));
+      if (!renderer.xr.isPresenting) camera.rotation.set(pitch, yaw, 0, 'YXZ');
+      camera.getWorldDirection(dir); dir.y = 0; dir.normalize();
+      rig.position.addScaledVector(dir, speed * dt);
+      const gust = 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(t * 0.21)) * (0.5 + 0.5 * Math.sin(t * 0.13 + 1.7));
+      audio.update(camera, gust, speed, dt);
+      renderer.render(scene, camera);
+    });
+
+    splat.initialized.then(() => {
+      status.textContent = '';
+      document.getElementById('web').disabled = false;
+      navigator.xr?.isSessionSupported('immersive-vr').then(ok => { document.getElementById('vr').disabled = !ok; });
+    }).catch(e => { status.textContent = 'Fehler: ' + e.message; });
+
+    document.getElementById('web').onclick = () => { document.getElementById('overlay').classList.add('hidden'); audio.start(); };
+    document.getElementById('vr').onclick = async () => {
+      audio.start();
+      const s = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'hand-tracking'] });
+      renderer.xr.setSession(s);
+      document.getElementById('overlay').classList.add('hidden');
+      s.addEventListener('end', () => document.getElementById('overlay').classList.remove('hidden'));
+    };
+    window.__splat = { snapshot(w = 800, h = 450) { renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix();
+      renderer.render(scene, camera); return renderer.domElement.toDataURL('image/jpeg', 0.85); }, rig, camera, setLook(y, p) { yaw = y; pitch = p; camera.rotation.set(p, y, 0, 'YXZ'); } };
+  </script>
+</body>
+</html>
