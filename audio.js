@@ -13,7 +13,7 @@ export class ForestAudio {
     if (!AC) return;
     const ctx = this.ctx = new AC();
     this.master = ctx.createGain();
-    this.master.gain.value = 0.9;
+    this.master.gain.value = 1.0;
     const comp = ctx.createDynamicsCompressor();
     comp.threshold.value = -12; comp.ratio.value = 3;
     this.master.connect(comp).connect(ctx.destination);
@@ -33,7 +33,7 @@ export class ForestAudio {
     // low wind bed (head-independent)
     const bed = ctx.createBufferSource(); bed.buffer = bbuf; bed.loop = true;
     const bedLp = ctx.createBiquadFilter(); bedLp.type = 'lowpass'; bedLp.frequency.value = 380;
-    this.bedGain = ctx.createGain(); this.bedGain.gain.value = 0.25;
+    this.bedGain = ctx.createGain(); this.bedGain.gain.value = 0.05;
     bed.connect(bedLp).connect(this.bedGain).connect(this.master);
     bed.start();
 
@@ -53,7 +53,7 @@ export class ForestAudio {
     });
 
     // footsteps bus
-    this.stepBus = ctx.createGain(); this.stepBus.gain.value = 0.32; this.stepBus.connect(this.master);
+    this.stepBus = ctx.createGain(); this.stepBus.gain.value = 0.14; this.stepBus.connect(this.master);
   }
 
   panner(ref = 4, rolloff = 1) {
@@ -85,14 +85,14 @@ export class ForestAudio {
     for (const c of this.canopy) {
       this.setPos(c.pan, _p.clone().add(c.off));
       const local = 0.5 + 0.5 * Math.sin(this.t * 0.37 + c.ph) * Math.sin(this.t * 0.11 + c.ph * 2);
-      const target = 0.05 + 0.35 * Math.pow(gust, 2.2) * (0.4 + 0.6 * local);
+      const target = 0.004 + 0.035 * Math.pow(gust, 3.0) * (0.3 + 0.7 * local);   // only a faint, rare leaf rustle
       c.g.gain.setTargetAtTime(target, now, 0.4);
     }
-    this.bedGain.gain.setTargetAtTime(0.12 + 0.25 * gust, now, 0.8);
+    this.bedGain.gain.setTargetAtTime(0.03 + 0.04 * gust, now, 1.5);
 
     // birds
     this.birdTimer -= dt;
-    if (this.birdTimer <= 0) { this.bird(); this.birdTimer = 5 + Math.random() * 14; }
+    if (this.birdTimer <= 0) { this.bird(); this.birdTimer = 4 + Math.random() * 10; }
     // footsteps while walking
     if (speed > 0.15) {
       this.stepTimer -= dt * (speed / 0.75);
@@ -106,15 +106,15 @@ export class ForestAudio {
     const kind = Math.random();
     const a = Math.random() * 6.283, r = 10 + Math.random() * 28;
     const pos = this.listenerPos.clone().add(new THREE.Vector3(Math.cos(a) * r, 4 + Math.random() * 14, Math.sin(a) * r));
-    const out = ctx.createGain(); out.gain.value = 0.55;
+    const out = ctx.createGain(); out.gain.value = 0.42;
     const pan = this.panner(6, 1);
     this.setPos(pan, pos);
     out.connect(pan).connect(this.master);
     const t0 = ctx.currentTime + 0.05;
-    if (kind < 0.30) this.finch(out, t0);
-    else if (kind < 0.55) this.blackbird(out, t0);
-    else if (kind < 0.75) this.tit(out, t0);
-    else if (kind < 0.88) this.pigeon(out, t0);
+    if (kind < 0.32) this.finch(out, t0);
+    else if (kind < 0.62) this.blackbird(out, t0);
+    else if (kind < 0.86) this.tit(out, t0);
+    else if (kind < 0.95) this.pigeon(out, t0);
     else this.woodpecker(out, t0, pan, pos);
   }
 

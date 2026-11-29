@@ -7,9 +7,9 @@ const $ = id => document.getElementById(id);
 const UA = navigator.userAgent;
 const IS_QUEST = /OculusBrowser|Quest/i.test(UA);
 const IS_VISION = /Macintosh/.test(UA) && navigator.maxTouchPoints > 1;
-const Q = IS_QUEST ? { lod0: 13, lod1: 32, imp: 105, fern: 16, sap: 28, rock: 36, pr: 1.0 }
-  : IS_VISION ? { lod0: 17, lod1: 40, imp: 115, fern: 22, sap: 34, rock: 45, pr: 1.0 }
-  : { lod0: 19, lod1: 44, imp: 120, fern: 26, sap: 38, rock: 50, pr: Math.min(devicePixelRatio, 2) };
+const Q = IS_QUEST ? { lod0: 13, lod1: 32, imp: 105, fern: 16, sap: 28, rock: 36, pr: 1.0, vsteps: 4 }
+  : IS_VISION ? { lod0: 17, lod1: 40, imp: 115, fern: 22, sap: 34, rock: 45, pr: 1.0, vsteps: 6 }
+  : { lod0: 19, lod1: 44, imp: 120, fern: 26, sap: 38, rock: 50, pr: Math.min(devicePixelRatio, 2), vsteps: 8 };
 
 // ------------------------------------------------------------------ deterministic world functions
 const CH = 32;            // chunk size (m)
@@ -57,15 +57,22 @@ addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; cam
 const SUN = new THREE.Vector3(0.35, 0.72, -0.6).normalize();   // morning sun ahead-right of the walking direction
 const U = {
   uTime: { value: 0 }, uGust: { value: 1 },
-  uSunDir: { value: SUN }, uSunCol: { value: new THREE.Color(1.0, 0.85, 0.64).multiplyScalar(2.7) },
-  uSkyCol: { value: new THREE.Color(0.42, 0.52, 0.58) }, uGndCol: { value: new THREE.Color(0.12, 0.11, 0.07) },
-  uFogCol: { value: new THREE.Color(0.10, 0.125, 0.105) }, uFogDen: { value: 0.022 },
+  uSunDir: { value: SUN }, uSunCol: { value: new THREE.Color(1.0, 0.82, 0.58).multiplyScalar(2.6) },
+  uSkyCol: { value: new THREE.Color(0.36, 0.46, 0.50) }, uGndCol: { value: new THREE.Color(0.10, 0.09, 0.06) },
+  uFogCol: { value: new THREE.Color(0.13, 0.15, 0.13) }, uFogDen: { value: 0.024 },
 };
 
 // ------------------------------------------------------------------ shaders
 const GLSL_COMMON = /* glsl */`
+  #define VSTEPS ${Q.vsteps}
   uniform float uTime, uGust, uFogDen;
   uniform vec3 uSunDir, uSunCol, uSkyCol, uGndCol, uFogCol;
+  float bayer(vec2 p) { // 4x4 ordered dither for LOD cross-fades
+    vec2 q = mod(floor(p), 4.0);
+    int i = int(q.x + q.y * 4.0);
+    float m[16] = float[16](0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.);
+    return (m[i] + 0.5) / 16.0;
+  }
   float hash12(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
   float vnoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
     return mix(mix(hash12(i), hash12(i + vec2(1, 0)), f.x), mix(hash12(i + vec2(0, 1)), hash12(i + vec2(1, 1)), f.x), f.y); }
@@ -77,30 +84,45 @@ const GLSL_COMMON = /* glsl */`
     float det = max(dot(T, T), dot(B, B)); float sc = det == 0.0 ? 0.0 : inversesqrt(det);
     return normalize(T * (mapN.x * sc) + B * (mapN.y * sc) + N * mapN.z);
   }
+  // canopy holes projected along the sun direction: same pattern lights the floor (dapples) and the air (shafts)
+  float canopyHole(vec3 p, float open) {
+    vec2 q = p.xz - uSunDir.xz / uSunDir.y * p.y;
+    q += vec2(sin(uTime * 0.8 + p.x * 0.2), cos(uTime * 0.6 + p.z * 0.2)) * 0.25 * uGust;
+    float n = vnoise(q * 0.55) * 0.55 + vnoise(q * 1.9) * 0.3 + vnoise(q * 5.0) * 0.15;
+    return smoothstep(0.66, 0.8, n + open * 0.5 - 0.12);
+  }
+  float hgPhase(float c, float g) { float g2 = g * g; return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * c, 1.5) * 0.0796; }
+  vec3 inscatter(vec3 dir, float d) {
+    // ray-marched dusty air: light shafts where the sun passes the canopy, denser haze near the ground
+    float L = min(d, 48.0), st = L / float(VSTEPS);
+    float j = bayer(gl_FragCoord.xy + floor(uTime * 60.0)) ;
+    float acc = 0.0;
+    float groundY = cameraPosition.y - 1.65;
+    for (int i = 0; i < VSTEPS; i++) {
+      vec3 p = cameraPosition + dir * (st * (float(i) + j));
+      float h = p.y - groundY;
+      float dens = 0.4 + 0.8 * exp(-max(h, 0.0) / 5.0);
+      float open = 0.35 + 0.65 * vnoise(p.xz * 0.025 + 3.0);
+      acc += canopyHole(p, open) * dens;
+    }
+    acc *= st / 48.0;
+    float ph = hgPhase(dot(dir, uSunDir), 0.62) + 0.05;
+    return uSunCol * acc * ph * 1.15;
+  }
   vec3 fogMix(vec3 col, vec3 w) {
-    vec3 v = w - cameraPosition; float d = length(v);
+    vec3 v = w - cameraPosition; float d = length(v); vec3 dir = v / d;
     float f = 1.0 - exp(-uFogDen * uFogDen * d * d);
-    float s = pow(max(dot(v / d, uSunDir), 0.0), 5.0);
-    return mix(col, uFogCol + uSunCol * 0.07 * s, f);
+    float s = pow(max(dot(dir, uSunDir), 0.0), 4.0);
+    vec3 fc = uFogCol + uSunCol * 0.09 * s;
+    return mix(col, fc, f) + inscatter(dir, d) * (1.0 - 0.6 * f);
   }
   // light = 0..1 sun visibility under the canopy; dapples move with the wind
-  float dapple(vec3 w, float light) {
-    vec2 p = w.xz - uSunDir.xz / uSunDir.y * w.y;
-    p += vec2(sin(uTime * 0.8 + w.x * 0.2), cos(uTime * 0.6 + w.z * 0.2)) * 0.25 * uGust;
-    float n = vnoise(p * 0.55) * 0.55 + vnoise(p * 1.9) * 0.3 + vnoise(p * 5.0) * 0.15;
-    return smoothstep(0.66, 0.8, n + light * 0.5 - 0.12);
-  }
+  float dapple(vec3 w, float light) { return canopyHole(w, light); }
   vec3 shadeIt(vec3 albedo, vec3 N, vec3 w, float light, float ao, float transl) {
     float vis = dapple(w, light);
     vec3 amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5) * ao * 1.5;
     float nl = dot(N, uSunDir);
     return albedo * (amb + uSunCol * vis * max(nl, 0.0) + uSunCol * vis * max(-nl, 0.0) * transl);
-  }
-  float bayer(vec2 p) { // 4x4 ordered dither for LOD cross-fades
-    vec2 q = mod(floor(p), 4.0);
-    int i = int(q.x + q.y * 4.0);
-    float m[16] = float[16](0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.);
-    return (m[i] + 0.5) / 16.0;
   }
 `;
 
@@ -185,7 +207,7 @@ async function loadAssets() {
     ['floor.jpg', true, true], ['floor_n.jpg', false, true], ['mud.jpg', true, true], ['mud_n.jpg', false, true],
     ['path.jpg', true, true], ['path_n.jpg', false, true], ['fern_02_d.jpg'], ['fern_02_n.jpg', false],
     ['rock_moss_set_01_d.jpg'], ['rock_moss_set_01_n.jpg', false], ['dead_tree_trunk_d.jpg'], ['dead_tree_trunk_n.jpg', false],
-    ['impostors.png']];
+    ['dry_branches_medium_01_d.jpg'], ['dry_branches_medium_01_n.jpg', false], ['impostors.png']];
   const [gltf, ...ts] = await Promise.all([new GLTFLoader().loadAsync('assets/forest.glb'), ...names.map(a => tex(...a))]);
   names.forEach((n, i) => { A[n[0].split('.')[0]] = ts[i]; });
   A.gltf = gltf;
@@ -238,6 +260,10 @@ function buildPools() {
   for (let v = 0; v < 4; v++) if (byName(`fern${v}`)) mk(`fern${v}`, `fern${v}`, 900, fernMat);
   for (let v = 0; v < 6; v++) mk(`rock${v}`, `rock${v}`, 120, () => vegMat({ map: A.rock_moss_set_01_d, nmap: A.rock_moss_set_01_n,
     sway: 0, aoBase: 0.55, fadeOut: [Q.rock - 8, Q.rock] }));
+  for (let v = 0; v < 3; v++) mk(`branches${v}`, `branches${v}`, 400, () => vegMat({ map: A.dry_branches_medium_01_d,
+    nmap: A.dry_branches_medium_01_n, sway: 0, aoBase: 0.5, fadeOut: [Q.fern, Q.fern + 4] }));
+  for (let v = 0; v < 2; v++) mk(`roots${v}`, `roots${v}`, 300, () => vegMat({ map: A.fir_bark, nmap: A.fir_bark_n, sway: 0,
+    aoBase: 0.45, tint: [0.85, 0.8, 0.72], fadeOut: [Q.rock - 16, Q.rock - 10] }));
   mk('log0', 'log0', 60, () => vegMat({ map: A.dead_tree_trunk_d, nmap: A.dead_tree_trunk_n, sway: 0, aoBase: 0.5, fadeOut: [Q.rock - 8, Q.rock] }));
   // impostors (camera-facing quads)
   const geo = new THREE.PlaneGeometry(1, 1); geo.translate(0, 0.5, 0);
@@ -281,7 +307,7 @@ const terrainTex = {};
 let terrainMat = null;
 
 function chunkInstances(cx, cz) {
-  const out = { trees: [], saps: [], ferns: [], rocks: [], logs: [] };
+  const out = { trees: [], saps: [], ferns: [], rocks: [], logs: [], branches: [], roots: [] };
   const x0 = cx * CH, z0 = cz * CH;
   const cell = 4.6;
   for (let gx = 0; gx < CH / cell; gx++) for (let gz = 0; gz < CH / cell; gz++) {
@@ -292,6 +318,7 @@ function chunkInstances(cx, cz) {
     const p = g > 0.18 ? 0.12 : 0.82;
     if (hash(ix, iz, 3) > p) continue;
     out.trees.push({ x, z, r: hash(ix, iz, 4) * 6.283, s: 0.8 + 0.45 * hash(ix, iz, 5), v: Math.floor(hash(ix, iz, 6) * 5) });
+    if (hash(ix, iz, 7) < (dp < 9 ? 0.55 : 0.2)) out.roots.push({ x, z, r: hash(ix, iz, 8) * 6.283, s: 0.9 + 0.4 * hash(ix, iz, 9), v: Math.floor(hash(ix, iz, 10) * 2) });
   }
   const c2 = 2.8;
   for (let gx = 0; gx < CH / c2; gx++) for (let gz = 0; gz < CH / c2; gz++) {
@@ -319,6 +346,13 @@ function chunkInstances(cx, cz) {
     if (hash(ix, iz, 33) < 0.3) out.rocks.push({ x, z, r: hash(ix, iz, 34) * 6.283, s: 0.4 + 0.9 * hash(ix, iz, 35) ** 2, v: Math.floor(hash(ix, iz, 36) * 6) });
     else if (hash(ix, iz, 37) < 0.08) out.logs.push({ x, z, r: hash(ix, iz, 38) * 6.283, s: 0.8 + 0.5 * hash(ix, iz, 39), v: 0 });
   }
+  const c5 = 4.5;
+  for (let gx = 0; gx < CH / c5; gx++) for (let gz = 0; gz < CH / c5; gz++) {
+    const ix = Math.floor(x0 / c5) + gx, iz = Math.floor(z0 / c5) + gz;
+    const x = (ix + hash(ix, iz, 41)) * c5, z = (iz + hash(ix, iz, 42)) * c5;
+    if (Math.abs(x - pathX(z)) < 1.2) continue;
+    if (hash(ix, iz, 43) < 0.45) out.branches.push({ x, z, r: hash(ix, iz, 44) * 6.283, s: 0.8 + 0.8 * hash(ix, iz, 45), v: Math.floor(hash(ix, iz, 46) * 3) });
+  }
   for (const k of Object.keys(out)) for (const e of out[k]) e.y = height(e.x, e.z);
   return out;
 }
@@ -338,7 +372,7 @@ function buildChunk(cx, cz) {
     near.push(...(c ? c.inst.trees : chunkInstances(cx + a, cz + b).trees));
   }
   const lightOf = (x, z) => 1 / (1 + 0.55 * canopyAt(x, z, near));
-  for (const k of ['saps', 'ferns', 'rocks', 'logs', 'trees']) for (const e of inst[k]) e.light = lightOf(e.x, e.z);
+  for (const k of Object.keys(inst)) for (const e of inst[k]) e.light = lightOf(e.x, e.z);
   // terrain
   const N = 33, step = CH / (N - 1);
   const pos = new Float32Array(N * N * 3), nrm = new Float32Array(N * N * 3), lit = new Float32Array(N * N);
@@ -426,6 +460,8 @@ function fill(camPos) {
     for (const e of c.inst.ferns) if (near(e, Q.fern)) put(`fern${e.v % fernVariants}`, e);
     for (const e of c.inst.rocks) if (near(e, Q.rock)) put(`rock${e.v}`, e);
     for (const e of c.inst.logs) if (near(e, Q.rock)) put('log0', e);
+    for (const e of c.inst.branches) if (near(e, Q.fern + 4)) put(`branches${e.v}`, e);
+    for (const e of c.inst.roots) if (near(e, Q.rock - 10)) put(`roots${e.v}`, e);
   }
   for (const arr of Object.values(POOLS)) for (const p of arr) p.end();
   if (POOLS.imp) POOLS.imp[0].cell.needsUpdate = true;
@@ -473,7 +509,7 @@ function buildMaterials() {
     fragmentShader: `uniform float uTime; uniform vec3 uSunCol; varying vec3 vN; varying vec3 vW; varying float vY;
       void main(){ vec3 V = normalize(cameraPosition - vW); float d = length(cameraPosition - vW);
         float a = pow(abs(dot(normalize(vN), V)), 2.0) * smoothstep(0.0, 0.25, vY) * smoothstep(1.0, 0.5, vY)
-          * smoothstep(2.0, 8.0, d) * (1.0 - smoothstep(45.0, 80.0, d)) * (0.85 + 0.15 * sin(uTime * 0.7 + vW.x * 0.3)) * 0.04;
+          * smoothstep(2.0, 8.0, d) * (1.0 - smoothstep(45.0, 80.0, d)) * (0.85 + 0.15 * sin(uTime * 0.7 + vW.x * 0.3)) * 0.022;
         gl_FragColor = vec4(uSunCol * a, 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -481,14 +517,14 @@ function buildMaterials() {
     transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
   });
   const sky = new THREE.Mesh(new THREE.SphereGeometry(300, 32, 16), new THREE.ShaderMaterial({
-    uniforms: { uSunDir: U.uSunDir, uFogCol: U.uFogCol },
+    uniforms: { ...U },
     vertexShader: `varying vec3 vDir; void main(){ vDir = normalize(position);
       vec4 p = projectionMatrix * mat4(mat3(viewMatrix)) * vec4(position, 1.0); gl_Position = p.xyww; }`,
-    fragmentShader: `uniform vec3 uSunDir, uFogCol; varying vec3 vDir;
+    fragmentShader: GLSL_COMMON + `varying vec3 vDir;
       void main(){ vec3 d = normalize(vDir);
         vec3 sky = mix(vec3(0.78, 0.84, 0.86), vec3(0.38, 0.54, 0.74), clamp(d.y, 0.0, 1.0));
         sky += vec3(1.0, 0.9, 0.7) * pow(max(dot(d, uSunDir), 0.0), 40.0) * 2.0;
-        gl_FragColor = vec4(mix(uFogCol, sky, smoothstep(0.12, 0.55, d.y)), 1.0);
+        gl_FragColor = vec4(mix(uFogCol, sky, smoothstep(0.12, 0.55, d.y)) + inscatter(d, 60.0) * 0.8, 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }`,
@@ -497,9 +533,56 @@ function buildMaterials() {
   sky.frustumCulled = false; sky.renderOrder = -1; scene.add(sky);
 }
 
+// ------------------------------------------------------------------ dust motes drifting through the sunbeams
+let dust = null;
+function buildDust() {
+  const n = IS_QUEST ? 900 : 2000, R = 9;
+  const pos = new Float32Array(n * 3), seed = new Float32Array(n);
+  for (let i = 0; i < n; i++) { pos[i * 3] = (Math.random() * 2 - 1) * R; pos[i * 3 + 1] = Math.random() * 6; pos[i * 3 + 2] = (Math.random() * 2 - 1) * R; seed[i] = Math.random(); }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('aSeed', new THREE.BufferAttribute(seed, 1));
+  const m = new THREE.ShaderMaterial({
+    uniforms: { ...U, uCenter: { value: new THREE.Vector3() }, uR: { value: R }, uPx: { value: renderer.getPixelRatio() } },
+    vertexShader: /* glsl */`
+      uniform float uTime, uGust; uniform vec3 uSunDir;
+      float hash12(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+      float vnoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(hash12(i), hash12(i + vec2(1, 0)), f.x), mix(hash12(i + vec2(0, 1)), hash12(i + vec2(1, 1)), f.x), f.y); }
+      float canopyHole(vec3 p, float open) {
+        vec2 q = p.xz - uSunDir.xz / uSunDir.y * p.y;
+        q += vec2(sin(uTime * 0.8 + p.x * 0.2), cos(uTime * 0.6 + p.z * 0.2)) * 0.25 * uGust;
+        float n = vnoise(q * 0.55) * 0.55 + vnoise(q * 1.9) * 0.3 + vnoise(q * 5.0) * 0.15;
+        return smoothstep(0.66, 0.8, n + open * 0.5 - 0.12);
+      }
+      uniform vec3 uCenter; uniform float uR, uPx; attribute float aSeed; varying float vB;
+      void main() {
+        vec3 p = position + vec3(sin(uTime * 0.07 + aSeed * 40.0), sin(uTime * 0.05 + aSeed * 17.0) * 0.4 - uTime * 0.02, cos(uTime * 0.06 + aSeed * 23.0)) * 1.5;
+        p.xz = mod(p.xz - uCenter.xz + uR, 2.0 * uR) - uR + uCenter.xz;   // wrap around the walker
+        p.y = mod(p.y, 6.0) + uCenter.y - 1.0;
+        vec4 mv = viewMatrix * vec4(p, 1.0);
+        float lit = canopyHole(p, 0.6);
+        vB = lit * (0.6 + 0.4 * sin(uTime * 2.0 + aSeed * 60.0)) * smoothstep(uR, uR * 0.6, length(p.xz - uCenter.xz));
+        gl_PointSize = clamp(uPx * 7.0 / max(-mv.z, 0.3) * (0.5 + aSeed), 1.0, 6.0);
+        gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: /* glsl */`
+      uniform vec3 uSunCol; varying float vB;
+      void main() { vec2 c = gl_PointCoord - 0.5; float a = smoothstep(0.5, 0.0, length(c));
+        if (vB * a < 0.01) discard;
+        gl_FragColor = vec4(uSunCol * vB * a * 0.22, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  });
+  dust = new THREE.Points(g, m); dust.frustumCulled = false; dust.renderOrder = 11; scene.add(dust);
+}
+
 // ------------------------------------------------------------------ walking (endless, along the path)
 const walk = { z: 0, speed: 0, target: 0, max: 0.75 };
 const audio = new ForestAudio();
+window.__audio = audio;
 const toggle = () => { walk.target = walk.target > 0 ? 0 : walk.max; };
 let yaw = 0, pitch = 0, drag = false, mv = 0, lx = 0, ly = 0;
 renderer.domElement.addEventListener('pointerdown', e => { drag = true; mv = 0; lx = e.clientX; ly = e.clientY; });
@@ -528,6 +611,7 @@ function frame() {
   const built = updateChunks(camW.x, camW.z);
   fillTimer -= dt;
   if (built || fillTimer <= 0 || camW.distanceTo(lastFill) > 1.5) { fill(camW); fillTimer = 0.25; lastFill.copy(camW); }
+  if (dust) dust.material.uniforms.uCenter.value.copy(camW);
   audio.update(camera, gust, walk.speed, dt);
   renderer.render(scene, camera);
 }
@@ -537,6 +621,7 @@ async function start() {
   fernVariants = [0, 1, 2, 3].filter(v => byName(`fern${v}`)).length || 1;
   buildMaterials();
   buildPools();
+  buildDust();
   // pre-build everything around the start so nothing pops in
   while (updateChunks(pathX(0), 0) > 0) { /* build all chunks in range */ }
   fill(new THREE.Vector3(pathX(0), 0, 0));
